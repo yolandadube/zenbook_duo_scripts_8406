@@ -1,0 +1,8 @@
+{
+  "uuid": "zenbook-duo-eyes@local",
+  "name": "Zenbook Duo eye comfort",
+  "description": "Keeps the OLED light high and dims the picture instead, so the screens flicker less at low brightness.",
+  "version": 1,
+  "shell-version": ["51"],
+  "session-modes": ["user", "unlock-dialog"]
+}

@@ -10,6 +10,7 @@ screens. Other models may need changes.
 |---|---|
 | Bottom screen turns off when the keyboard is docked, on when lifted off | `setup-home.sh` |
 | Both screens rotate with the laptop while the keyboard is off | `setup-home.sh` |
+| Less OLED flicker (light kept high, picture dimmed instead) and warmer evening colours | `setup-home.sh` |
 | Touch and pen matched to the right screen | `setup-home.sh` |
 | F8 swaps windows between screens, F11 emoji, Fn+F power mode | both setup scripts |
 | Brightness, keyboard light, microphone and F12 (Settings) keys | `setup-root.sh` |
@@ -53,6 +54,7 @@ sudo bash face-unlock.sh undo
 zenbook-keyring off
 systemctl --user disable --now zenbook-duo.service
 gnome-extensions disable zenbook-duo-swap@local
+gnome-extensions disable zenbook-duo-eyes@local
 ```
 
 The F8, F11 and Fn+F shortcuts can be removed in Settings > Keyboard.
@@ -62,6 +64,7 @@ The F8, F11 and Fn+F shortcuts can be removed in Settings > Keyboard.
 ```sh
 zenbook-duo                 # list of all commands
 zenbook-duo rotation off    # stop the screens rotating
+zenbook-duo eyes off        # normal dimming again ("eyes on" to return)
 zenbook-pen-test            # draw on both screens to test the pen
 sudo python3 key-test.py    # see what each special key sends
 ```
@@ -72,6 +75,9 @@ sudo python3 key-test.py    # see what each special key sends
   "in no way as secure as a password". Admin commands still need your password.
 - `face-unlock.sh` checks every download it makes against a fixed checksum. It
   uses Howdy 3.0.2 and dlib 20.0.1, and does not update itself.
+- Eye comfort is a software stand-in for the "OLED Flicker-Free Dimming" setting in
+  the ASUS Windows app. The flicker itself has not been measured on Ubuntu. The mouse
+  pointer is not dimmed, and screen recordings come out darker while it is on.
 - Fn+Esc (Fn-lock) is not supported.
 
 ## Credits

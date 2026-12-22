@@ -9,6 +9,9 @@
                              keyboard is off
   zenbook-duo swap           swap the windows of the two screens (F8)
   zenbook-duo profile        next power mode (Fn+F)
+  zenbook-duo eyes on|off    less OLED flicker: keep the light high and dim the
+                             picture instead (a number 0-100 sets the light)
+  zenbook-duo eyes           show what eye comfort is doing
   zenbook-duo status         show what is detected
   zenbook-duo backlight 0-3  keyboard backlight (keyboard docked or cabled)
 
@@ -16,6 +19,7 @@ Layouts are temporary, never saved, so logging out always resets them.
 """
 import fcntl
 import glob
+import json
 import os
 import re
 import subprocess
@@ -274,6 +278,34 @@ def profile():
     print(new)
 
 
+def eyes(choice=None):
+    """Talk to the eye comfort add-on; the choice is kept for the next login."""
+    if choice is not None:
+        level = {"on": 80, "off": 0}.get(choice)
+        if level is None:
+            level = int(choice)
+        folder = os.path.join(GLib.get_user_config_dir(), "zenbook-duo")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "eye-comfort"), "w") as f:
+            f.write(f"{level}\n")
+
+    def ask(method, args=None):
+        return Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+            "org.gnome.Shell", "/local/zenbook/Eyes", "local.zenbook.Eyes", method,
+            args, None, Gio.DBusCallFlags.NONE, 3000, None).unpack()
+    try:
+        if choice is not None:
+            ask("SetFloor", GLib.Variant("(i)", (level,)))
+        state = json.loads(ask("Status")[0])
+    except GLib.Error as e:
+        sys.exit(f"The eye comfort add-on is not running (log out and in once): {e.message}")
+    print("eye comfort:", f"on, light kept at {state['floor']}% or more"
+          if state["floor"] else "off")
+    for s in state["screens"]:
+        print(f"  {s['screen']}: brightness {s['brightness']}%, light {s['light']}%, "
+              f"picture darkened {round(s['shade'] / 2.55)}%")
+
+
 def backlight(level):
     for iface in glob.glob("/sys/bus/usb/devices/*:1.4"):
         if not read(iface + "/modalias").startswith("usb:v0B05p1B2C"):
@@ -312,6 +344,11 @@ def main():
         swap()
     elif args == ["profile"]:
         profile()
+    elif args == ["eyes"]:
+        eyes()
+    elif len(args) == 2 and args[0] == "eyes" and (
+            args[1] in ("on", "off") or re.fullmatch(r"\d\d?|100", args[1])):
+        eyes(args[1])
     elif args == ["status"]:
         print("keyboard docked:", "yes" if docked() else "no")
         locked = rotation_setting().get_boolean("orientation-lock")

@@ -5,13 +5,17 @@
 set -eu
 [ "$(id -u)" != 0 ] || { echo "Please run this without sudo."; exit 1; }
 SRC=$(cd "$(dirname "$0")" && pwd)/home-files
-EXT=zenbook-duo-swap@local
-mkdir -p ~/.local/bin ~/.config/systemd/user ~/.local/share/gnome-shell/extensions/$EXT
+EXTS="zenbook-duo-swap@local zenbook-duo-eyes@local"
+mkdir -p ~/.local/bin ~/.config/systemd/user
 for f in zenbook-duo zenbook-keyring zenbook-pen-test; do
     install -m 755 "$SRC/$f" ~/.local/bin/$f
 done
 install -m 644 "$SRC/zenbook-duo.service" ~/.config/systemd/user/
-install -m 644 "$SRC/$EXT/metadata.json" "$SRC/$EXT/extension.js" ~/.local/share/gnome-shell/extensions/$EXT/
+for e in $EXTS; do
+    D=~/.local/share/gnome-shell/extensions/$e
+    mkdir -p "$D"
+    install -m 644 "$SRC/$e/metadata.json" "$SRC/$e/extension.js" "$D/"
+done
 systemctl --user daemon-reload
 systemctl --user enable zenbook-duo.service
 systemctl --user restart zenbook-duo.service
@@ -23,8 +27,14 @@ for t in tablet touchscreen; do
     gsettings set $P/04f3:425a/ output "['SDC','0x419d','0x00000000','eDP-2']"
 done
 
-# Special keys and the swap add-on; anything you added yourself is kept
-python3 - "$EXT" <<'P'
+# Warmer screen colours from sunset to sunrise
+N=org.gnome.settings-daemon.plugins.color
+gsettings set $N night-light-schedule-automatic true
+gsettings set $N night-light-temperature 3700
+gsettings set $N night-light-enabled true
+
+# Special keys and the add-ons; anything you added yourself is kept
+python3 - $EXTS <<'P'
 import os
 import sys
 from gi.repository import Gio
@@ -47,8 +57,7 @@ s.set_strv("custom-keybindings",
            have + [BASE + k + "/" for k in wanted if BASE + k + "/" not in have])
 s = Gio.Settings.new("org.gnome.shell")
 have = s.get_strv("enabled-extensions")
-if sys.argv[1] not in have:
-    s.set_strv("enabled-extensions", have + [sys.argv[1]])
+s.set_strv("enabled-extensions", have + [e for e in sys.argv[1:] if e not in have])
 Gio.Settings.sync()
 P
-echo "Done. Log out and back in once for the swap key."
+echo "Done. Log out and back in once for the swap key and eye comfort."
