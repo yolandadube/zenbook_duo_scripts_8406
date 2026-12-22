@@ -1,0 +1,188 @@
+#!/usr/bin/python3
+"""Draw on both screens to test the pen. Esc or the Finish button closes it.
+
+Saves a short summary (no drawings) to ~/.cache/zenbook-pen-test.txt
+"""
+import math
+import os
+import sys
+
+import gi
+for _name, _version in (("Gtk", "4.0"), ("Gdk", "4.0"), ("Graphene", "1.0")):
+    gi.require_version(_name, _version)
+from gi.repository import Gdk, Gio, GLib, Graphene, Gtk
+
+RESULT = os.path.expanduser("~/.cache/zenbook-pen-test.txt")
+AXIS, KIND = Gdk.AxisUse, Gdk.EventType
+
+
+def colour(text):
+    c = Gdk.RGBA()
+    c.parse(text)
+    return c
+
+
+PAPER, INK, FINGER, MOUSE, MARK = map(colour, (
+    "#fdfdf8", "#1a3fb0", "#e08a2c", "#777777", "#e01b24"))
+
+
+class Page(Gtk.Widget):
+    def __init__(self, name):
+        super().__init__(hexpand=True, vexpand=True)
+        self.name, self.dots, self.last = name, [], None
+        self.count, self.spot = 0, None
+        self.seen = {"pen near": 0, "pen strokes": 0, "eraser": 0, "finger": 0,
+                     "tilt": False, "low": 1.0, "high": 0.0, "buttons": set()}
+        self.text = Gtk.Label()
+        c = Gtk.EventControllerLegacy()
+        c.connect("event", self.on_event)
+        self.add_controller(c)
+        self.show_text()
+
+    def show_text(self):
+        s = self.seen
+        pressure = (f"{s['low']:.0%} to {s['high']:.0%}" if s["high"] else "-")
+        buttons = ", ".join(map(str, sorted(s["buttons"]))) or "-"
+        self.text.set_text(
+            f"{self.name}     pen strokes: {s['pen strokes']}     pressure: {pressure}"
+            f"     tilt: {'yes' if s['tilt'] else '-'}     side buttons: {buttons}"
+            f"     eraser: {'yes' if s['eraser'] else '-'}     finger touches: {s['finger']}"
+            + (f"     position: {self.spot[0]:.0f}, {self.spot[1]:.0f}" if self.spot else ""))
+
+    def add(self, x, y, size, ink):
+        if self.last:
+            x0, y0 = self.last
+            steps = min(200, max(1, int(math.hypot(x - x0, y - y0) / 2)))
+        else:
+            x0, y0, steps = x, y, 1
+        for i in range(1, steps + 1):
+            self.dots.append((x0 + (x - x0) * i / steps, y0 + (y - y0) * i / steps,
+                              size, ink))
+        del self.dots[:-8000]
+        self.last = (x, y)
+        self.queue_draw()
+
+    def on_event(self, controller, _event):
+        # PyGObject passes None as the event here, so ask the controller for it.
+        event = controller.get_current_event()
+        if event is None:
+            return False
+        self.count += 1
+        kind, tool, s = event.get_event_type(), event.get_device_tool(), self.seen
+        if kind in (KIND.TOUCH_BEGIN, KIND.TOUCH_UPDATE, KIND.TOUCH_END):
+            if kind == KIND.TOUCH_BEGIN:
+                s["finger"] += 1
+                self.last = None
+            x, y = self.local(event)
+            self.spot = (x, y)
+            self.add(x, y, 6, FINGER)
+            if kind == KIND.TOUCH_END:
+                self.last = None
+            self.show_text()
+            return True
+        if kind in (KIND.MOTION_NOTIFY, KIND.BUTTON_PRESS):
+            self.spot = self.local(event)
+            self.queue_draw()
+        if tool is None:            # mouse: grey line while the button is held
+            if (kind == KIND.MOTION_NOTIFY
+                    and event.get_modifier_state() & Gdk.ModifierType.BUTTON1_MASK):
+                self.add(*self.spot, 3, MOUSE)
+            else:
+                self.last = None
+            self.show_text()
+            return False
+        if kind == KIND.PROXIMITY_IN:
+            s["pen near"] += 1
+        eraser = tool.get_tool_type() == Gdk.DeviceToolType.ERASER
+        if kind == KIND.BUTTON_PRESS:
+            if event.get_button() == 1:
+                self.last = None
+                s["eraser" if eraser else "pen strokes"] += 1
+            else:
+                s["buttons"].add(event.get_button())
+        if kind == KIND.BUTTON_RELEASE and event.get_button() == 1:
+            self.last = None
+        ok, pressure = event.get_axis(AXIS.PRESSURE)
+        for axis in (AXIS.XTILT, AXIS.YTILT):
+            has, value = event.get_axis(axis)
+            if has and abs(value) > 0.02:
+                s["tilt"] = True
+        if (kind == KIND.MOTION_NOTIFY and ok and pressure > 0
+                and event.get_modifier_state() & Gdk.ModifierType.BUTTON1_MASK):
+            s["low"], s["high"] = min(s["low"], pressure), max(s["high"], pressure)
+            x, y = self.local(event)
+            if eraser:
+                self.dots = [d for d in self.dots if math.hypot(d[0] - x, d[1] - y) > 20]
+                self.queue_draw()
+            else:
+                self.add(x, y, 1 + 11 * pressure, INK)
+        self.show_text()
+        return True
+
+    def local(self, event):
+        _ok, x, y = event.get_position()
+        native = self.get_native()
+        dx, dy = native.get_surface_transform()
+        _ok, point = native.compute_point(self, Graphene.Point().init(x - dx, y - dy))
+        return point.x, point.y
+
+    def do_snapshot(self, snapshot):
+        snapshot.append_color(PAPER, Graphene.Rect().init(
+            0, 0, self.get_width(), self.get_height()))
+        for x, y, size, ink in self.dots:
+            snapshot.append_color(ink, Graphene.Rect().init(
+                x - size / 2, y - size / 2, size, size))
+        if self.spot:               # red cross: where the computer sees the pen
+            x, y = self.spot
+            snapshot.append_color(MARK, Graphene.Rect().init(x - 14, y - 0.75, 28, 1.5))
+            snapshot.append_color(MARK, Graphene.Rect().init(x - 0.75, y - 14, 1.5, 28))
+
+
+class App(Gtk.Application):
+    def __init__(self, check):
+        super().__init__(application_id="local.zenbook.PenTest",
+                         flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.check, self.pages = check, []
+
+    def do_activate(self):
+        for monitor in Gdk.Display.get_default().get_monitors():
+            name = {"eDP-1": "TOP SCREEN", "eDP-2": "BOTTOM SCREEN"}.get(
+                monitor.get_connector(), monitor.get_connector())
+            page = Page(name)
+            self.pages.append(page)
+            bar = Gtk.Box(spacing=12, margin_top=8, margin_bottom=8,
+                          margin_start=12, margin_end=12)
+            page.text.set_hexpand(True)
+            page.text.set_wrap(True)
+            done = Gtk.Button(label="Finish")
+            done.connect("clicked", lambda *_: self.finish())
+            bar.append(page.text)
+            bar.append(done)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            box.append(bar)
+            box.append(page)
+            window = Gtk.ApplicationWindow(application=self, title="Pen test", child=box)
+            keys = Gtk.EventControllerKey()
+            keys.connect("key-pressed", lambda _c, key, *_:
+                         key == Gdk.KEY_Escape and (self.finish() or True))
+            window.add_controller(keys)
+            window.fullscreen_on_monitor(monitor)
+            window.present()
+        if self.check:
+            for page in self.pages:
+                page.add(50, 50, 6, INK)
+                page.add(300, 200, 6, INK)
+            GLib.timeout_add(2000, self.finish)
+
+    def finish(self):
+        lines = [f"{p.name}: {p.seen} events={p.count} last={p.spot} "
+                 f"size={p.get_width()}x{p.get_height()}" for p in self.pages]
+        if not self.check:
+            with open(RESULT, "w") as f:
+                f.write("\n".join(lines) + "\n")
+        print("\n".join(lines))
+        self.quit()
+        return False
+
+
+App("--check" in sys.argv).run([])

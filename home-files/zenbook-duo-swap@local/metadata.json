@@ -1,0 +1,7 @@
+{
+  "uuid": "zenbook-duo-swap@local",
+  "name": "Zenbook Duo screen swap",
+  "description": "Swaps the windows of the two screens when the swap key is pressed.",
+  "version": 1,
+  "shell-version": ["50", "51", "52"]
+}

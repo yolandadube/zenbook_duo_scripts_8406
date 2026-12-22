@@ -1,0 +1,327 @@
+#!/usr/bin/python3
+"""Zenbook Duo (UX8406MA) helper for GNOME on Wayland.
+
+  zenbook-duo watch          follow the keyboard: docked = top screen only,
+                             lifted off = both screens, bottom one below
+  zenbook-duo auto           apply the right layout once
+  zenbook-duo top|both       choose a layout by hand (until the next dock/undock)
+  zenbook-duo rotation on|off  turn both screens with the laptop when the
+                             keyboard is off
+  zenbook-duo swap           swap the windows of the two screens (F8)
+  zenbook-duo profile        next power mode (Fn+F)
+  zenbook-duo status         show what is detected
+  zenbook-duo backlight 0-3  keyboard backlight (keyboard docked or cabled)
+
+Layouts are temporary, never saved, so logging out always resets them.
+"""
+import fcntl
+import glob
+import os
+import re
+import subprocess
+import sys
+
+import gi
+gi.require_version("GUdev", "1.0")
+from gi.repository import Gio, GLib, GUdev
+
+TOP, BOTTOM = "eDP-1", "eDP-2"
+DEST = "org.gnome.Mutter.DisplayConfig"
+PATH = "/org/gnome/Mutter/DisplayConfig"
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def docked():
+    """True if the keyboard sits on the dock pins (not just on a USB-C cable)."""
+    for dev in glob.glob("/sys/bus/usb/devices/*"):
+        if read(dev + "/idVendor") == "0b05" and read(dev + "/idProduct") == "1b2c":
+            if read(dev + "/physical_location/panel") == "front":
+                return True
+    return False
+
+
+def call(method, args=None):
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    return bus.call_sync(DEST, PATH, DEST, method, args, None,
+                         Gio.DBusCallFlags.NONE, 10000, None)
+
+
+def get_state():
+    serial, monitors, logical, props = call("GetCurrentState").unpack()
+    modes = {}
+    for (connector, *_), mode_list, _props in monitors:
+        best = next((m for m in mode_list if m[6].get("is-current")), None) \
+            or next((m for m in mode_list if m[6].get("is-preferred")), mode_list[0])
+        modes[connector] = best
+    return serial, modes, logical, props
+
+
+def active(logical):
+    return {m[0] for lm in logical for m in lm[5]}
+
+
+def rotation_setting():
+    # GNOME's own "orientation lock" switch, so the two always agree.
+    return Gio.Settings.new("org.gnome.settings-daemon.peripherals.touchscreen")
+
+
+def orientation():
+    """How the laptop is held: normal, left-up, right-up, bottom-up, undefined."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        return bus.call_sync(
+            "net.hadess.SensorProxy", "/net/hadess/SensorProxy",
+            "org.freedesktop.DBus.Properties", "Get",
+            GLib.Variant("(ss)", ("net.hadess.SensorProxy",
+                                  "AccelerometerOrientation")),
+            None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+    except GLib.Error:
+        return "undefined"
+
+
+def set_layout(which, held="normal"):
+    serial, modes, logical, props = get_state()
+    if TOP not in modes or (which == "both" and BOTTOM not in modes):
+        print("built-in screens not available (lid closed?), leaving as is")
+        return
+    if set(modes) - {TOP, BOTTOM}:
+        print("external monitor connected, leaving the layout alone")
+        return
+    scale = next((lm[2] for lm in logical for m in lm[5] if m[0] == TOP),
+                 modes[TOP][4])
+    height = modes[TOP][2]
+    if props.get("layout-mode", 1) == 1:
+        height = round(height / scale)
+    # Sideways, the screens stand next to each other like the pages of a book.
+    turn = {"left-up": 1, "right-up": 3}.get(held, 0)
+    if which == "top":
+        places = {TOP: (0, 0)}
+    elif held == "left-up":
+        places = {BOTTOM: (0, 0), TOP: (height, 0)}
+    elif held == "right-up":
+        places = {TOP: (0, 0), BOTTOM: (height, 0)}
+    else:
+        places = {TOP: (0, 0), BOTTOM: (0, height)}
+    wanted = [(x, y, scale, turn, name == TOP, [(name, modes[name][0], {})])
+              for name, (x, y) in places.items()]
+    now = {(lm[0], lm[1], lm[3], lm[5][0][0]) for lm in logical}
+    if now == {(w[0], w[1], w[3], w[5][0][0]) for w in wanted}:
+        print(f"layout already '{which}'")
+        return
+    call("ApplyMonitorsConfig", GLib.Variant(
+        "(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, wanted, {})))
+    print(f"layout set to '{which}', held {held}")
+
+
+def auto():
+    set_layout("top" if docked() else "both")
+    return GLib.SOURCE_REMOVE
+
+
+def watch():
+    pending = [0]
+    held = ["normal"]           # last clear direction; lying flat keeps it
+    turning = [0]
+    claimed = [False]
+    settings = rotation_setting()
+    system = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+
+    def sensor(method):
+        try:
+            system.call_sync("net.hadess.SensorProxy", "/net/hadess/SensorProxy",
+                             "net.hadess.SensorProxy", method, None, None,
+                             Gio.DBusCallFlags.NONE, 3000, None)
+            return True
+        except GLib.Error as e:
+            print(f"rotation sensor: {e.message}")
+            return False
+
+    def follow_sensor():
+        """Use the sensor only while it is needed."""
+        want = not docked() and not settings.get_boolean("orientation-lock")
+        if want and not claimed[0]:
+            claimed[0] = sensor("ClaimAccelerometer")
+        elif not want and claimed[0]:
+            sensor("ReleaseAccelerometer")
+            claimed[0] = False
+        if not claimed[0]:
+            held[0] = "normal"
+        else:
+            note(orientation())
+
+    def note(direction):
+        if direction in ("left-up", "right-up"):
+            held[0] = direction
+        elif direction in ("normal", "bottom-up"):
+            held[0] = "normal"
+
+    def turn():
+        turning[0] = 0
+        if docked():
+            return GLib.SOURCE_REMOVE
+        try:                    # keep a hand-picked "top only"
+            both = BOTTOM in active(get_state()[2])
+            set_layout("both" if both else "top", held[0])
+        except GLib.Error as e:
+            print(f"could not rotate: {e.message}")
+        return GLib.SOURCE_REMOVE
+
+    def turn_soon():
+        if turning[0]:
+            GLib.source_remove(turning[0])
+        turning[0] = GLib.timeout_add(800, turn)
+
+    def on_sensor(_bus, _sender, _path, _iface, _signal, params):
+        changed = params.unpack()[1]
+        if claimed[0] and "AccelerometerOrientation" in changed:
+            before = held[0]
+            note(changed["AccelerometerOrientation"])
+            if held[0] != before or turning[0]:
+                turn_soon()
+
+    def on_switch(*_args):
+        follow_sensor()
+        turn_soon()
+
+    def on_proxy(*_args):       # the sensor service (re)started
+        claimed[0] = False
+        follow_sensor()
+
+    def run():
+        pending[0] = 0
+        try:
+            follow_sensor()
+            set_layout("top" if docked() else "both", held[0])
+        except GLib.Error as e:
+            print(f"could not set layout: {e.message}")
+        return GLib.SOURCE_REMOVE
+
+    def schedule(ms=700):
+        if pending[0]:
+            GLib.source_remove(pending[0])
+        pending[0] = GLib.timeout_add(ms, run)
+
+    last = [docked()]
+
+    def on_usb(_client, _action, _device):
+        # Compare states so that unrelated USB devices don't undo a manual choice.
+        def check():
+            state = docked()
+            if state != last[0]:
+                last[0] = state
+                schedule()
+            return GLib.SOURCE_REMOVE
+        GLib.timeout_add(300, check)
+
+    def on_sleep(_bus, _sender, _path, _iface, _signal, params):
+        if not params.unpack()[0]:      # woke up
+            last[0] = docked()
+            schedule(2000)
+
+    client = GUdev.Client.new(["usb"])
+    client.connect("uevent", on_usb)
+    system.signal_subscribe("net.hadess.SensorProxy",
+                            "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                            "/net/hadess/SensorProxy", None,
+                            Gio.DBusSignalFlags.NONE, on_sensor)
+    Gio.bus_watch_name_on_connection(system, "net.hadess.SensorProxy",
+                                     Gio.BusNameWatcherFlags.NONE, on_proxy, None)
+    settings.connect("changed::orientation-lock", on_switch)
+    system.signal_subscribe("org.freedesktop.login1",
+                            "org.freedesktop.login1.Manager", "PrepareForSleep",
+                            "/org/freedesktop/login1", None,
+                            Gio.DBusSignalFlags.NONE, on_sleep)
+    schedule()
+    GLib.MainLoop().run()
+
+
+def tell(title, text):
+    subprocess.run(["notify-send", "--transient", "--app-name=Zenbook Duo",
+                    "--hint=string:x-canonical-private-synchronous:zenbook-duo",
+                    title, text], check=False)
+
+
+def swap():
+    try:
+        moved = Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+            "org.gnome.Shell", "/local/zenbook/Swap", "local.zenbook.Swap", "Swap",
+            None, None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+        print(f"windows moved: {moved}")
+    except GLib.Error as e:
+        sys.exit(f"The swap add-on is not running (log out and in once): {e.message}")
+
+
+def profile():
+    """Quiet/saver -> balanced -> performance -> ..."""
+    def ctl(*args):
+        return subprocess.run(["powerprofilesctl", *args], check=True,
+                              capture_output=True, text=True).stdout
+    have = re.findall(r"^[* ]\s*([a-z-]+):$", ctl("list"), re.M)
+    order = [p for p in ("power-saver", "balanced", "performance") if p in have]
+    now = ctl("get").strip()
+    new = order[(order.index(now) + 1) % len(order)] if now in order else "balanced"
+    ctl("set", new)
+    names = {"power-saver": "Power saver", "balanced": "Balanced",
+             "performance": "Performance"}
+    tell("Power mode", names[new])
+    print(new)
+
+
+def backlight(level):
+    for iface in glob.glob("/sys/bus/usb/devices/*:1.4"):
+        if not read(iface + "/modalias").startswith("usb:v0B05p1B2C"):
+            continue
+        for node in glob.glob(iface + "/*/hidraw/hidraw*"):
+            report = bytearray(16)
+            report[:5] = bytes([0x5A, 0xBA, 0xC5, 0xC4, level])
+            try:
+                fd = os.open("/dev/" + os.path.basename(node), os.O_RDWR)
+            except PermissionError:
+                sys.exit("No permission yet: run the setup script with sudo first.")
+            try:
+                # HIDIOCSFEATURE(16)
+                fcntl.ioctl(fd, 0xC0004806 | (len(report) << 16), report)
+            finally:
+                os.close(fd)
+            print(f"keyboard backlight set to {level}")
+            return
+    sys.exit("Keyboard not found on USB (backlight does not work over Bluetooth).")
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)
+    args = sys.argv[1:]
+    if args == ["watch"]:
+        watch()
+    elif args == ["auto"]:
+        auto()
+    elif args in (["top"], ["both"]):
+        set_layout(args[0])
+    elif len(args) == 2 and args[0] == "rotation" and args[1] in ("on", "off"):
+        rotation_setting().set_boolean("orientation-lock", args[1] == "off")
+        Gio.Settings.sync()
+        print(f"automatic rotation is {args[1]}")
+    elif args == ["swap"]:
+        swap()
+    elif args == ["profile"]:
+        profile()
+    elif args == ["status"]:
+        print("keyboard docked:", "yes" if docked() else "no")
+        locked = rotation_setting().get_boolean("orientation-lock")
+        print("automatic rotation:", "off" if locked else "on (keyboard off only)")
+        print("screens on:", ", ".join(sorted(active(get_state()[2]))))
+    elif len(args) == 2 and args[0] == "backlight" and args[1] in ("0", "1", "2", "3"):
+        backlight(int(args[1]))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

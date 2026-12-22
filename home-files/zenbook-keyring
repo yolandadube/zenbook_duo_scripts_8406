@@ -1,0 +1,142 @@
+#!/usr/bin/python3
+"""Open the saved-passwords store (keyring) automatically after a face login.
+
+  zenbook-keyring setup    set it up (asks for your passwords)
+  zenbook-keyring off      undo: go back to using your login password
+  zenbook-keyring unlock   used automatically at login
+
+The store gets a password of its own. That password is sealed by this laptop's
+security chip (TPM), so the sealed copy is useless on any other computer.
+"""
+import getpass
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+SEALED = HOME + "/.config/zenbook-keyring/keyring.cred"
+RING = HOME + "/.local/share/keyrings/login.keyring"
+UNIT = "zenbook-keyring.service"
+UNIT_FILE = HOME + "/.config/systemd/user/" + UNIT
+UNIT_TEXT = """[Unit]
+Description=Open the saved-passwords store after login
+After=gnome-keyring-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/zenbook-keyring unlock
+
+[Install]
+WantedBy=gnome-keyring-daemon.service
+"""
+UNLOCK, CHANGE = 1, 2
+
+
+def control(op, *words, wait=10):
+    """Talk to gnome-keyring the way the login screen does. True = accepted."""
+    path = os.environ["XDG_RUNTIME_DIR"] + "/keyring/control"
+    body = b"".join(struct.pack(">I", len(w)) + w for w in words)
+    end = time.monotonic() + wait
+    while True:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(15)
+        try:
+            s.connect(path)
+            break
+        except OSError:
+            s.close()
+            if time.monotonic() > end:
+                sys.exit("The keyring service is not running.")
+            time.sleep(0.2)
+    with s:
+        s.sendall(b"\0" + struct.pack(">II", 8 + len(body), op) + body)
+        reply = b""
+        while len(reply) < 8:
+            part = s.recv(8 - len(reply))
+            if not part:
+                return False
+            reply += part
+    return struct.unpack(">II", reply)[1] == 0
+
+
+def seal(secret):
+    os.makedirs(os.path.dirname(SEALED), mode=0o700, exist_ok=True)
+    subprocess.run(["systemd-creds", "--user", "--name=keyring",
+                    "--with-key=host+tpm2", "encrypt", "-", SEALED + ".new"],
+                   input=secret, check=True)
+    if unseal(SEALED + ".new") != secret:
+        sys.exit("The security chip did not return the same password. Stopping.")
+    os.chmod(SEALED + ".new", 0o600)
+    os.replace(SEALED + ".new", SEALED)
+
+
+def unseal(path=SEALED):
+    return subprocess.run(["systemd-creds", "--user", "--name=keyring",
+                           "decrypt", path, "-"],
+                          stdout=subprocess.PIPE, check=True).stdout
+
+
+def ask(text):
+    return getpass.getpass(text).encode()
+
+
+def setup():
+    if os.path.exists(SEALED):
+        sys.exit("Already set up. To start over: zenbook-keyring off")
+    old = ask("Your current login password: ")
+    if not old or not control(UNLOCK, old):
+        sys.exit("That password does not open the keyring. Nothing was changed.")
+    print("\nNow choose a NEW password just for your saved passwords.\n"
+          "Write it down: you only need it if the security chip is ever reset.")
+    new = ask("New keyring password: ")
+    if len(new) < 8:
+        sys.exit("Please use at least 8 characters. Nothing was changed.")
+    if new == old:
+        sys.exit("It must differ from your login password. Nothing was changed.")
+    if ask("Same again: ") != new:
+        sys.exit("Those did not match. Nothing was changed.")
+    shutil.copy2(RING, RING + ".before-zenbook-keyring")
+    seal(new)
+    if not control(CHANGE, old, new):
+        os.remove(SEALED)
+        sys.exit("The keyring did not accept the change. Nothing was changed.")
+    os.makedirs(os.path.dirname(UNIT_FILE), exist_ok=True)
+    with open(UNIT_FILE, "w") as f:
+        f.write(UNIT_TEXT)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", UNIT], check=True)
+    print("\nDone. Log out and back in with your face to try it.")
+
+
+def off():
+    if not os.path.exists(SEALED):
+        sys.exit("It is not set up.")
+    login = ask("Your login password: ")
+    if not login or ask("Same again: ") != login:
+        sys.exit("Those did not match. Nothing was changed.")
+    if not control(CHANGE, unseal(), login):
+        sys.exit("The keyring did not accept the change. Nothing was changed.")
+    subprocess.run(["systemctl", "--user", "disable", UNIT])
+    for path in (UNIT_FILE, SEALED):
+        if os.path.exists(path):
+            os.remove(path)
+    subprocess.run(["systemctl", "--user", "daemon-reload"])
+    print("Undone. The keyring uses your login password again.")
+
+
+def unlock():
+    if not control(UNLOCK, unseal()):
+        sys.exit("The keyring did not accept the sealed password.")
+    print("Keyring opened.")
+
+
+if __name__ == "__main__":
+    action = {"setup": setup, "off": off, "unlock": unlock}.get(
+        sys.argv[1] if len(sys.argv) == 2 else "")
+    if not action:
+        sys.exit(__doc__)
+    action()

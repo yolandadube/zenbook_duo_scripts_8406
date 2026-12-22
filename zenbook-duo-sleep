@@ -1,0 +1,26 @@
+#!/bin/sh
+# Runs just before sleep ("pre") and after waking up ("post").
+light() { systemctl kill --signal="$1" zenbook-duo-hotkeys.service 2>/dev/null || true; }
+
+# The closed lid sits on the docked keyboard, which would otherwise keep waking
+# the laptop. Lid and power button still wake it.
+no_wake() {
+    for dev in "${SYSUSB:-/sys/bus/usb/devices}"/*; do
+        [ -e "$dev/power/wakeup" ] || continue
+        [ "$(cat "$dev/idVendor" 2>/dev/null):$(cat "$dev/idProduct" 2>/dev/null)" = 0b05:1b2c ] || continue
+        echo disabled > "$dev/power/wakeup"
+        echo "keyboard may not wake the laptop"
+    done
+}
+
+# After sleep the sensor service stops answering for the light sensor, which
+# breaks automatic brightness. A restart brings it back. Wait for it: the desktop
+# asks for the sensor only once, as soon as this script is done.
+sensors() { timeout 10 systemctl try-restart iio-sensor-proxy.service || true; }
+
+case "${1:-}" in
+    setup) no_wake; sensors ;;
+    pre)   no_wake; light USR1; sleep 0.5 ;;
+    post)  light USR2; sensors ;;
+esac
+exit 0

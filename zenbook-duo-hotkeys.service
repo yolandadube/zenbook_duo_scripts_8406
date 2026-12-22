@@ -1,0 +1,22 @@
+[Unit]
+Description=Zenbook Duo keyboard special keys
+
+[Service]
+ExecStart=/usr/bin/python3 -I -u /usr/local/lib/zenbook-duo/hotkeys.py
+Restart=on-failure
+RestartSec=3
+# Only what it needs: the keyboard and the virtual key device.
+DevicePolicy=closed
+DeviceAllow=char-hidraw rw
+DeviceAllow=/dev/uinput rw
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_NETLINK
+IPAddressDeny=any
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
